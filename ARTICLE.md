@@ -1,0 +1,29 @@
+You really want to get a haircut, so you decide to book one online. At the same time, someone else also decides to get a haircut and books the same slot as you. Who should the system prioritize in this case? What if there are hundreds of people trying to book an appointment at 14:00 on a Saturday? Or if the server crashes? Or if multiple servers have different versions of the calendar? That's what my distributed booking system is trying to solve. The project was inspired by an online booking platform in Kazakhstan, zapis.kz.
+
+**From 1 salon to 5000**
+
+To create a more realistic salon booking system, the project runs on 5000 salons and requests come and go all the time. The salons are sharded onto small replica groups (salon number modulo the group count), and every booking, cancellation or lookup becomes an entry in its group's log. Here the state machine takes its current state and a command, processes the command according to predefined rules, and produces a resulting state and an outcome. The machine is deterministic to make sure that given the same initial state and the same sequence of commands, the system produces the same resulting state and results. Since every server in a group keeps its own copy of the calendars, we want to make sure that all copies have the same confirmed/cancelled appointments. My booking works like a compare-and-swap (CAS): "if the time slot is free, book, else reject". Here Raft is implemented to establish agreement on the ordered sequence of commands, so I didn't need a separate total order broadcast. Regarding the CAP theorem, the salon booking system is prioritizing CP over AP inside each group, because our main goal is to ensure that there are no double bookings. An entry is committed once a majority of the group has stored it; only then do servers apply it to their state machines and the leader replies.
+
+What if confirmation of the appointment is lost? For instance, you successfully book an appointment but the confirmation message was lost because of WiFi issues. What do you do? You would wait several seconds and then try to book the appointment again. To make sure that this retry doesn't create a second booking, each request has a unique identifier associated with its salon. The state machine stores the result of previously processed requests and returns that result whenever the same request is received again. This is called idempotence which provides exactly once effects for repeated booking commands. That's not exactly-once delivery: messages can still be lost or repeated.
+
+To test my system, we need to check what happens if something goes off the script. I introduced a simulation with network delays, message loss, server crashing, and network partitions. To make it more realistic, I made some of the salons more popular so that the booking traffic there is more chaotic. For instance, more customers competed for the weekend slots in the afternoon. Under more chaotic conditions, I tested whether acknowledged bookings survived failures and whether replicas could recover their state. I also explored an important distinction between a rejected booking and an unanswered booking. An unanswered request is not necessarily unsuccessful. The appointment might already exist, even if the customer never received confirmation. This motivated the introduction of an in-doubt state and a query_booking operation to investigate the outcome. The lookup goes through the log too, which makes it linearizable: an outdated server can't answer it. "Unknown" only means the booking hadn't committed when the lookup did, not that it never will, so the client resends the same request and idempotence keeps it to one booking.
+
+**What surprised me**
+
+Each leader handles about 200 requests per simulated second since every request costs 5 ms. One group flattened at 199, three reached 594, five only 778 of 800, and p95 latency fell from 9.9 seconds (one group) to 190 ms (five). Why not 800? Popular salons sent about 26% of traffic to group 0, more than one leader can handle. Static sharding creates hot spots.
+
+Retries surprised me most. With the same 2,400 requests, a 200 ms timeout with backoff answered 99.8%, while a fixed 50 ms delay without backoff answered only 38.6% and sent 34 messages per request instead of 15. In my simulation only new requests cost the leader time; duplicates and "busy" replies are free, so the waste was network messages. Impatient clients used up their retries while still waiting in line and gave up as in doubt. A real server would probably do worse.
+
+With 30% message loss every request was still answered; at 50% about 95%, at 70% only about 7%. Even then: zero double bookings, no lost confirmations, and after recovery lookups resolved every in-doubt request.
+
+**CP, but only per group**
+
+When I took away one group's majority for two seconds, it answered only 31 of 159 requests within 500 ms, while the other four answered all of theirs at their usual 21 ms. The cut-off group refuses to confirm; other groups never notice. An AP design would keep confirming bookings on both sides of a split, so two customers could get the same slot, with the conflict found only after the network heals.
+
+**Limits and reproducing it**
+
+Everything runs in one Python process with simulated time, so "200 per second" is a number I chose, not real capacity. Crashed servers keep their memory, so I never tested losing a disk. Passing 63 tests and 80 random chaos seeds is evidence, not proof.
+
+Runs are seeded, so failures replay exactly. With Python 3.10+ and pytest, run `python -m pytest -q` for the tests and `python chaos_demo.py` for the live dashboard; `chaos_sweep.py` and the `*_experiment.py` scripts regenerate every number above.
+
+So who gets the Saturday 14:00 haircut? Whoever lands first in the log. The other person gets an honest "slot taken" instead of a surprise at the salon.

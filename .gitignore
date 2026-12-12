@@ -2,3 +2,8 @@
 __pycache__/
 .pytest_cache/
 .DS_Store
+
+# Local review copies
+/project_review.zip
+/project_final_review.zip
+/project_updated.zip

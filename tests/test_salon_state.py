@@ -110,3 +110,50 @@ def test_same_commands_give_identical_state_on_two_replicas():
     results_b = [b.apply(c) for c in cmds]
     assert results_a == results_b
     assert a.snapshot() == b.snapshot()
+
+def test_malformed_procedure_and_start_are_invalid_requests():
+    state = SalonState()
+    for i, (procedure, start) in enumerate((
+        ("wax", 600), ([], 600), (Procedure.WAX, -1), (Procedure.WAX, True),
+        (Procedure.WAX, 600.5), (Procedure.WAX, "600"),
+    )):
+        command = book(str(i), procedure, start)
+        assert state.apply(command).reason == "invalid_request"
+        assert state.apply(command) == state.seen[str(i)]
+    assert not state.bookings
+
+
+def test_new_cancellation_of_cancelled_booking_has_distinct_reason():
+    state = SalonState()
+    booking = state.apply(book("book", Procedure.WAX, 600))
+    cancel = Cancel("cancel", booking.booking_id)
+    assert state.apply(cancel).ok
+    assert state.apply(Cancel("another-cancel", booking.booking_id)).reason == "already_cancelled"
+    assert state.apply(cancel).ok
+
+
+def test_lookup_of_successful_cancel_reports_cancelled():
+    # Regression: this used to return "unknown" because the lookup compared
+    # the cancel's request ID with the original Book's request ID.
+    state = SalonState()
+    booking = state.apply(book("book", Procedure.WAX, 600))
+    cancelled = state.apply(Cancel("cancel", booking.booking_id))
+    lookup = state.query_booking("cancel")
+    assert lookup.status == "cancelled"
+    assert lookup.original_result == cancelled
+    assert lookup.booking is None  # the Book belongs to request "book", not "cancel"
+    assert state.query_booking("book").status == "cancelled"
+    failed = state.apply(Cancel("missing", "b99"))
+    assert state.query_booking("missing").status == "rejected"
+    assert state.query_booking("missing").original_result == failed
+
+
+def test_reused_request_id_with_different_command_is_a_conflict():
+    state = SalonState()
+    first = state.apply(book("r1", Procedure.WAX, at(0, 10), ANNA))
+    other = state.apply(book("r1", Procedure.HAIRCUT, at(0, 12), BOB))
+    assert first.ok
+    assert not other.ok and other.reason == "request_id_conflict"
+    assert state.apply(book("r1", Procedure.WAX, at(0, 10), ANNA)) == first  # a real retry
+    assert len(state.bookings) == 1
+    assert state.seen["r1"] == first

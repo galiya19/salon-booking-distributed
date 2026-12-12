@@ -20,6 +20,7 @@ class Simulation:
         self.min_delay = min_delay
         self.max_delay = max_delay
         self.nodes = {}
+        self.blocked_links = set()
         self.stats = Counter()  # sent / dropped / delivered / lost_to_crash
         self._queue = []        # (time, tiebreak, callable)
         self._tiebreak = 0
@@ -34,15 +35,24 @@ class Simulation:
         self._tiebreak += 1
         heapq.heappush(self._queue, (self.now + delay, self._tiebreak, fn))
 
+    def partition(self, left, right):
+        self.blocked_links.update(frozenset((a, b)) for a in left for b in right)
+
+    def heal(self):
+        self.blocked_links.clear()
+
     def send(self, src, dst, msg):
         self.stats["sent"] += 1
-        if self.rng.random() < self.drop_prob:
+        if frozenset((src, dst)) in self.blocked_links or self.rng.random() < self.drop_prob:
             self.stats["dropped"] += 1
             return
         delay = self.rng.randint(self.min_delay, self.max_delay)
         self.schedule(delay, lambda: self._deliver(src, dst, msg))
 
     def _deliver(self, src, dst, msg):
+        if frozenset((src, dst)) in self.blocked_links:
+            self.stats["dropped"] += 1
+            return
         node = self.nodes[dst]
         if node.crashed:
             self.stats["lost_to_crash"] += 1

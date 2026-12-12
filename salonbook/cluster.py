@@ -10,6 +10,10 @@ class Envelope:
     salon_id: int
     command: object  # a Book or Cancel
 
+    @property
+    def request_id(self):
+        return (self.salon_id, self.command.request_id)
+
 
 class Router:
     """Maps a salon to a replica group (0 .. num_groups-1)."""
@@ -36,8 +40,8 @@ class SalonCluster:
     def apply(self, envelope: Envelope) -> Result:
         """Apply a command to the right salon, return the Result."""
         salon_state = self.salons.get(envelope.salon_id)
-       
+
         if salon_state is None:
-            
+
             return Result(ok=False, reason="unknown_salon")
         return salon_state.apply(envelope.command)

@@ -2,6 +2,7 @@ import random
 import time
 from collections import Counter
 
+from .metrics import latency_summary
 from .cluster import Envelope
 from .types import (
     Book, Customer, Procedure, DAY_MIN, OPEN_MIN, CLOSE_MIN, SLOT_MIN,
@@ -92,3 +93,117 @@ def run_load(cluster, requests):
         "double_bookings": count_double_bookings(cluster),
         "retry_mismatches": retry_mismatches,
     }
+
+
+def run_distributed_load(sim, groups, client, requests, spacing=5):
+    """Schedule bookings and measure how many unique requests receive a reply."""
+    per_salon = Counter()
+    per_group = Counter()
+    request_ids = set()
+    simulation_start = sim.now
+    wall_clock_start = time.perf_counter()
+
+    for index, request in enumerate(requests):
+        per_salon[request.salon_id] += 1
+        per_group[client.router.group_for(request.salon_id)] += 1
+        request_ids.add(request.request_id)
+        sim.schedule(index * spacing, lambda request=request: client.submit(request))
+
+    # Leave time after the last submission for retries and replica catch-up.
+    submission_window = len(requests) * spacing
+    retry_window = client.timeout * client.max_attempts
+    sim.run(simulation_start + submission_window + retry_window + 500)
+    elapsed = time.perf_counter() - wall_clock_start
+    simulated_seconds = (sim.now - simulation_start) / 1000
+    completed = 0
+    outcomes = Counter()
+    for request_id in request_ids:
+        if request_id in client.results:
+            completed += 1
+            result = client.results[request_id]
+            outcome = "accepted" if result.ok else f"rejected:{result.reason}"
+        elif request_id in client.pending:
+            outcome = "pending"
+        else:
+            outcome = "in_doubt"
+        outcomes[outcome] += 1
+
+    latency = latency_summary(client, request_ids, sim.now - simulation_start)
+    return {
+        **latency,
+        "latency_p50_ms": latency["p50_ms"],
+        "latency_p95_ms": latency["p95_ms"],
+        "requests": len(requests),
+        "unique_requests": len(request_ids),
+        "duplicate_requests": len(requests) - len(request_ids),
+        "completed": completed,
+        "completion_rate": completed / len(request_ids) if request_ids else 0,
+        "execution_seconds": elapsed,
+        "simulation_ms": sim.now - simulation_start,
+        "execution_throughput": completed / elapsed if elapsed else 0,
+        "simulated_throughput": (
+        completed / simulated_seconds if simulated_seconds else 0
+        ),
+        "outcomes": dict(outcomes),
+        "top_salons": per_salon.most_common(5),
+        "per_group": dict(sorted(per_group.items())),
+        "network_stats": dict(sim.stats),
+        "total_sends": client.total_sends,
+    }
+
+
+def count_distributed_double_bookings(groups):
+    """Count overlapping appointments across all replica copies."""
+
+    overlaps = 0
+    for replicas in groups.values():
+        for replica in replicas:
+            overlaps += count_double_bookings(replica.state)
+    return overlaps
+
+
+def replicas_match(first, other):
+    if first.log != other.log:
+        return False
+
+    if first.commit_index != other.commit_index:
+        return False
+
+    if first.applied_seq != other.applied_seq:
+        return False
+
+    if first.state.seen != other.state.seen:
+        return False
+
+    if first.state.salons.keys() != other.state.salons.keys():
+        return False
+
+    for salon_id, salon in first.state.salons.items():
+        other_salon = other.state.salons[salon_id]
+
+        if salon.bookings != other_salon.bookings:
+            return False
+
+        if salon.seen != other_salon.seen:
+            return False
+
+        if salon.counter != other_salon.counter:
+            return False
+
+    return True
+
+
+def check_group_consistency(groups):
+    """Check whether replicas have converged within each group."""
+
+    consistency = {}
+
+    for group_id, replicas in groups.items():
+        first = replicas[0]
+
+        consistency[group_id] = all(
+            replicas_match(first, replica)
+            for replica in replicas[1:]
+        )
+
+    return consistency

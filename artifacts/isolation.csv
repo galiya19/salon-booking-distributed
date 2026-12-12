@@ -1,0 +1,16 @@
+mode,group,submitted_during_fault,answered_directly,answered_within_500ms,p50_ms,in_doubt_before_reconcile,unknown_then_resubmitted,left_in_doubt,double_bookings,identical,acks_on_every_replica
+baseline,0,159,159,159,23,0,0,0,0,True,True
+baseline,1,97,97,97,21,0,0,0,0,True,True
+baseline,2,90,90,90,20.5,0,0,0,0,True,True
+baseline,3,79,79,79,21,0,0,0,0,True,True
+baseline,4,75,75,75,22,0,0,0,0,True,True
+crash majority of group 0,0,159,117,31,1219,42,42,0,0,True,True
+crash majority of group 0,1,97,97,97,21,42,42,0,0,True,True
+crash majority of group 0,2,90,90,90,22.0,42,42,0,0,True,True
+crash majority of group 0,3,79,79,79,22,42,42,0,0,True,True
+crash majority of group 0,4,75,75,75,20,42,42,0,0,True,True
+partition group 0,0,159,60,31,476.0,99,99,0,0,True,True
+partition group 0,1,97,97,97,22,99,99,0,0,True,True
+partition group 0,2,90,90,90,21.0,99,99,0,0,True,True
+partition group 0,3,79,79,79,21,99,99,0,0,True,True
+partition group 0,4,75,75,75,21,99,99,0,0,True,True

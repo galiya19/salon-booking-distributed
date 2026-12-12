@@ -1,168 +1,301 @@
 from dataclasses import dataclass
-from urllib import request
 
-from .messages import Request, Response
+from .group_state import GroupState
+from .messages import Redirect, Request, Response
 from .salon_state import SalonState
 from .sim import Node
-
-@dataclass(frozen=True)
-class Replicate:
-    seq: int
-    command: object
+from .types import Result
 
 
 @dataclass(frozen=True)
-class Heartbeat:
-    last_seq: int
+class LogEntry:
+    term: int
+    command: object  # None is an empty command used after an election
 
 
 @dataclass(frozen=True)
-class CatchUp:
-    from_seq: int
+class RequestVote:
+    term: int
+    candidate_id: str
+    last_log_index: int
+    last_log_term: int
+
+
+@dataclass(frozen=True)
+class VoteResponse:
+    term: int
+    vote_granted: bool
+
+
+@dataclass(frozen=True)
+class AppendEntries:
+    term: int
+    leader_id: str
+    prev_log_index: int
+    prev_log_term: int
+    entries: tuple
+    leader_commit: int
+
+
+@dataclass(frozen=True)
+class AppendResponse:
+    term: int
+    success: bool
+    prev_log_index: int
+    match_index: int
 
 
 class ReplicaNode(Node):
-    """One copy of a salon's calendar. Node r0 is the leader.
+    """One replica of a salon calendar, using Raft."""
 
-    Contract with the rest of the project:
-      - self.state        : a SalonState
-      - self.applied_seq  : how many commands this replica has applied, in order
-                            (view.py reads it)
-      - the leader answers the client with Response(request_id, result)
-    """
-
-    def __init__(self, node_id, peers, is_leader=False):
+    def __init__(self, node_id, peers, salon_ids=None, service_ms=0, queue_limit=64):
         super().__init__(node_id)
-        self.peers = peers            # ids of the other replicas
-        self.is_leader = is_leader
-        self.state = SalonState()
-        self.applied_seq = 0
-        self.log = {}
-        self.buffer = {}
-        self.heartbeat_interval = 10
+        if service_ms < 0:
+            raise ValueError("service_ms must be nonnegative")
+        if queue_limit < 1:
+            raise ValueError("queue_limit must be positive")
+        self.queue_limit = queue_limit
+        self.queued = set()
+        self.service_ms = service_ms
+        self.available_at = 0
+        self.peers = peers
 
+        if salon_ids is None:
+            self.state = SalonState()
+        else:
+            self.state = GroupState(salon_ids)
+
+        self.role = "follower"
+        self.current_term = 0
+        self.voted_for = None
+        self.leader_id = None
+        self.votes_received = set()
+
+        # Index 0 is a placeholder so real entries start at index 1.
+        self.log = [LogEntry(0, None)]
+        self.commit_index = 0
+        self.applied_seq = 0
+
+        self.next_index = {}
+        self.match_index = {}
+        self.waiting_clients = {}
+
+        self.heartbeat_interval = 10
+        self.election_timeout = 0
+        self.election_deadline = 0
+
+    @property
+    def is_leader(self):
+        return self.role == "leader"
 
     def on_start(self):
-        if self.is_leader:
-            self.set_timer(self.heartbeat_interval, self._heartbeat)    
+        self._reset_election_timer()
 
+    def _reset_election_timer(self):
+        self.election_timeout = self.sim.rng.randint(50, 100)
+        self.election_deadline = self.sim.now + self.election_timeout
+        self.set_timer(self.election_timeout, self._election_timeout_expired)
 
-    def on_message(self, src, msg):
-        # A client sends a booking or cancellation request.
-        if isinstance(msg, Request):
-            if self.is_leader:
-                self._handle_request(src, msg)
-
-    # A follower receives a command from the leader.
-        elif isinstance(msg, Replicate):
-            if not self.is_leader:
-                self._handle_replicate(msg)
-
-    # A follower receives the leader's latest sequence number.
-        elif isinstance(msg, Heartbeat):
-            if not self.is_leader:
-                if self.applied_seq < msg.last_seq:
-                    self._request_catchup()
-
-    # The leader receives a request for missing commands.
-        elif isinstance(msg, CatchUp):
-            if self.is_leader:
-                self._send_missing(src, msg.from_seq)
-
-
-    def _handle_request(self, src, msg):
-        command = msg.command
-        rid = command.request_id
-
-        # Duplicate client request:
-        # return the previous result without replicating again.
-        if rid in self.state.seen:
-            result = self.state.seen[rid]
-            self.send(src, Response(rid, result))
+    def _election_timeout_expired(self):
+        if self.role == "leader":
             return
-
-        # Assign the next sequence number.
-        seq = self.applied_seq + 1
-
-        # Save the command so followers can request it later.
-        self.log[seq] = command
-
-        # Apply the command to the leader's calendar.
-        result = self.state.apply(command)
-        self.applied_seq = seq
-
-        # Send the command to every follower.
-        for peer in self.peers:
-            self.send(peer, Replicate(seq, command))
-
-        # Respond to the client.
-        self.send(src, Response(rid, result))
-
-
-    def _handle_replicate(self, msg):
-        seq = msg.seq
-
-        # Already applied this command.
-        if seq <= self.applied_seq:
+        if self.sim.now < self.election_deadline:
             return
+        self._start_election()
 
-        # Store the command until it can be applied in order.
-        self.buffer[seq] = msg.command
+    def _has_majority(self):
+        total_nodes = len(self.peers) + 1
+        majority = total_nodes // 2 + 1
+        return len(self.votes_received) >= majority
 
-        # Apply any consecutive commands now available.
-        self._apply_buffered()
-
-        # If a gap remains, ask the leader for missing entries.
-        if self.buffer:
-            self._request_catchup()
-
-    def _apply_buffered(self):
-        next_seq = self.applied_seq + 1
-
-        while next_seq in self.buffer:
-            command = self.buffer.pop(next_seq)
-
-            self.state.apply(command)
-            self.applied_seq = next_seq
-
-            next_seq += 1
-
-    def _request_catchup(self):
-        leader_id = "r0"
-
-        self.send(
-            leader_id,
-            CatchUp(self.applied_seq + 1)
+    def _start_election(self):
+        self.current_term += 1
+        self.role = "candidate"
+        self.leader_id = None
+        self.voted_for = self.id
+        self.votes_received = {self.id}
+        self._reset_election_timer()
+        if self._has_majority():
+            self._become_leader()
+            return
+        vote = RequestVote(
+            self.current_term, self.id, len(self.log) - 1, self.log[-1].term
         )
-
-    def _send_missing(self, follower_id, from_seq):
-        for seq in range(from_seq, self.applied_seq + 1):
-            command = self.log[seq]
-            self.send(
-                follower_id,
-                Replicate(seq, command)
-            )
-
-    def _heartbeat(self):
-        if not self.is_leader:
-            return
-
         for peer in self.peers:
-            self.send(peer, Heartbeat(self.applied_seq))
+            self.send(peer, vote)
 
-        # Schedule the next heartbeat.
-        self.set_timer(
-            self.heartbeat_interval,
-            self._heartbeat
-        )
+    def _become_follower(self, term):
+        if term > self.current_term:
+            self.current_term = term
+            self.voted_for = None
+        self.role = "follower"
+        self.leader_id = None
+        self.waiting_clients.clear()
+        self.queued.clear()
 
     def on_recover(self):
-        if self.is_leader:
-            # Restart heartbeat after leader recovery.
-            self.set_timer(
-                self.heartbeat_interval,
-                self._heartbeat
-            )
-        else:
-            # Ask the leader for commands missed during the crash.
-            self._request_catchup()
+        self._become_follower(self.current_term)
+        self._reset_election_timer()
+
+    def _become_leader(self):
+        self.available_at = self.sim.now
+        self.role = "leader"
+        self.leader_id = self.id
+
+        self.next_index = {}
+        self.match_index = {}
+
+        for peer in self.peers:
+            self.next_index[peer] = len(self.log)
+            self.match_index[peer] = 0
+
+        self.log.append(LogEntry(self.current_term, None))
+        self._advance_commit()
+        self._heartbeat(self.current_term)
+
+    def _heartbeat(self, term):
+        if not self.is_leader or term != self.current_term:
+            return
+        self._broadcast_log()
+        self.set_timer(self.heartbeat_interval, lambda: self._heartbeat(term))
+
+    def _broadcast_log(self):
+        for peer in self.peers:
+            self._send_log(peer)
+
+    def _send_log(self, peer):
+        start = self.next_index[peer]
+        prev = start - 1
+        self.send(peer, AppendEntries(
+            self.current_term, self.id, prev, self.log[prev].term,
+            tuple(self.log[start:]), self.commit_index,
+        ))
+
+    def on_message(self, src, msg):
+        if isinstance(msg, Request):
+            if self.is_leader:
+                self._admit_request(src, msg.command)
+            elif self.leader_id is not None:
+                self.send(src, Redirect(msg.command.request_id, self.leader_id, msg.token))
+            return
+
+        if msg.term > self.current_term:
+            self._become_follower(msg.term)
+            self._reset_election_timer()
+
+        if isinstance(msg, RequestVote):
+            self._handle_vote_request(src, msg)
+        elif isinstance(msg, AppendEntries):
+            self._handle_append(src, msg)
+        elif msg.term == self.current_term:
+            if isinstance(msg, VoteResponse) and self.role == "candidate":
+                if msg.vote_granted:
+                    self.votes_received.add(src)
+                    if self._has_majority():
+                        self._become_leader()
+            elif isinstance(msg, AppendResponse) and self.is_leader:
+                self._handle_append_response(src, msg)
+
+    def _handle_vote_request(self, src, msg):
+        up_to_date = (msg.last_log_term, msg.last_log_index) >= (
+            self.log[-1].term, len(self.log) - 1
+        )
+        granted = (
+            msg.term == self.current_term
+            and self.voted_for in (None, msg.candidate_id)
+            and up_to_date
+        )
+        if granted:
+            self.voted_for = msg.candidate_id
+            self._reset_election_timer()
+        self.send(src, VoteResponse(self.current_term, granted))
+
+    def _handle_append(self, src, msg):
+        prev = msg.prev_log_index
+        if msg.term < self.current_term:
+            self.send(src, AppendResponse(self.current_term, False, prev, 0))
+            return
+
+        self._become_follower(msg.term)
+        self.leader_id = msg.leader_id
+        self._reset_election_timer()
+        if prev >= len(self.log) or self.log[prev].term != msg.prev_log_term:
+            self.send(src, AppendResponse(self.current_term, False, prev, 0))
+            return
+
+        for offset, entry in enumerate(msg.entries):
+            index = prev + 1 + offset
+            if index == len(self.log) or self.log[index].term != entry.term:
+                self.log[index:] = msg.entries[offset:]
+                break
+
+        matched = prev + len(msg.entries)
+        self.commit_index = max(self.commit_index, min(msg.leader_commit, matched))
+        self._apply_committed()
+        self.send(src, AppendResponse(self.current_term, True, prev, matched))
+
+    def _handle_append_response(self, src, msg):
+        if msg.success:
+            self.match_index[src] = max(self.match_index[src], msg.match_index)
+            self.next_index[src] = self.match_index[src] + 1
+            self._advance_commit()
+        elif (msg.prev_log_index == self.next_index[src] - 1
+              and msg.prev_log_index > self.match_index[src]):
+            self.next_index[src] -= 1
+            self._send_log(src)
+
+    def _advance_commit(self):
+        """Commit through a current-term entry once a majority has copied it."""
+        replicated = sorted([len(self.log) - 1, *self.match_index.values()], reverse=True)
+        majority_index = replicated[len(replicated) // 2]
+        if majority_index > self.commit_index and self.log[majority_index].term == self.current_term:
+            self.commit_index = majority_index
+            self._apply_committed()
+
+    def _apply_committed(self):
+        """Apply committed commands in order and reply to waiting clients."""
+        while self.applied_seq < self.commit_index:
+            self.applied_seq += 1
+            command = self.log[self.applied_seq].command
+            if command is not None:
+                result = self.state.apply(command)
+                for client in self.waiting_clients.pop(self.applied_seq, ()):
+                    self.send(client, Response(command.request_id, result))
+
+    def _admit_request(self, src, command):
+        """One FIFO worker per leader handles client messages. Raft timers run independently."""
+        rid = command.request_id
+        duplicate = self.state.duplicate_result(command)
+        if duplicate is not None:  # an applied retry, or a reused ID with a different command
+            self.send(src, Response(rid, duplicate))
+            return
+        if rid in self.queued:
+            return
+        for index in range(self.commit_index + 1, len(self.log)):
+            pending = self.log[index].command
+            if pending == command:  # same command, not just the same ID
+                self.waiting_clients.setdefault(index, set()).add(src)
+                return
+        outstanding = len(self.queued) + len(self.log) - 1 - self.commit_index
+        if outstanding >= self.queue_limit:
+            self.send(src, Response(rid, Result(False, reason="busy")))
+            return
+        if self.service_ms == 0:
+            self._handle_request(src, command)
+            return
+        self.queued.add(rid)
+        term = self.current_term
+        self.available_at = max(self.sim.now, self.available_at) + self.service_ms
+
+        def finish():
+            if self.is_leader and self.current_term == term:
+                self.queued.discard(rid)
+                self._handle_request(src, command)
+
+        self.set_timer(self.available_at - self.sim.now, finish)
+
+    def _handle_request(self, src, command):
+        self.waiting_clients[len(self.log)] = {src}
+        self.log.append(LogEntry(self.current_term, command))
+        self._advance_commit()
+        self._broadcast_log()
